@@ -1,7 +1,8 @@
 import { Geometry, LineString } from "ol/geom";
 import { Draw, Modify, Select } from "ol/interaction";
 
-import { Feature } from "ol";
+import { Feature, Map as OlMap } from "ol";
+import { Options as DrawOptions } from "ol/interaction/Draw";
 import { primaryAction, platformModifierKeyOnly, altKeyOnly, singleClick } from "ol/events/condition";
 import { measureStyleFunciton } from "./Styler";
 import { Style } from "ol/style";
@@ -113,6 +114,37 @@ class LengthDrawer extends BaseDrawer<LengthMark> {
 }
 
 /**
+ * 그리는 중 오른쪽 클릭으로 마지막에 찍은 점을 지우는 Draw (1.4.1+).
+ * 첫 점만 남았을 때 지우면 그리기를 취소한다. 그리지 않을 때의 오른쪽 클릭은 건드리지 않는다.
+ */
+export class UndoPointDraw extends Draw {
+    private sketching = false;
+    private onContextMenu = (e: MouseEvent) => {
+        if (!this.getActive() || !this.sketching) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.removeLastPoint();
+    };
+
+    constructor(options: DrawOptions) {
+        super(options);
+        this.on('drawstart', () => { this.sketching = true; });
+        this.on(['drawend', 'drawabort'], () => { this.sketching = false; });
+    }
+
+    setMap(map: OlMap | null) {
+        this.getMap()?.getViewport().removeEventListener('contextmenu', this.onContextMenu);
+        super.setMap(map);
+        map?.getViewport().addEventListener('contextmenu', this.onContextMenu);
+    }
+
+    setActive(active: boolean) {
+        if (!active) this.sketching = false;
+        super.setActive(active);
+    }
+}
+
+/**
  * Polyline: 측정 표시 없이 선형 병변(주름선·경계선)을 라벨로 기록하는 개곡선 도구. (1.4+)
  * 저장 형식은 Length와 같다 (coco = [x1, y1, x2, y2, ...]).
  */
@@ -122,7 +154,8 @@ export class PolylineDrawer extends LengthDrawer {
     }
 
     createDraw(layer:VectorLayer<Feature<Geometry>>) {
-        this.draw = new Draw({
+        // 그리는 중 오른쪽 클릭 = 마지막 점 지우기
+        this.draw = new UndoPointDraw({
             source: layer.getSource(),
             type: "LineString",
             freehand: false,

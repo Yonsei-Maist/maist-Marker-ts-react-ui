@@ -32,6 +32,8 @@ import { DRAWER_MAP, DRAW_OBJECT, FIT_POINT, IS_DRAWER_VECTOR, MAP_HEIGHT, MAP_W
 import ImageLayer from "ol/layer/Image";
 import ImageCanvasSource from "ol/source/ImageCanvas";
 import MaskDrawer, { createMaskCanvasFunction, getMaskSettings } from "../drawer/MaskDrawer";
+import MagicWandDrawer from "../drawer/MagicWandDrawer";
+import { Checkbox, FormControlLabel } from "@mui/material";
 import { Button, Slider, Stack, Typography } from "@mui/material";
 import { CURRENT_INSTANCE } from "@/constants/tag";
 
@@ -111,12 +113,21 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
             draw.on('drawend', (evt: DrawEvent) => {
                 let feature = evt.feature;
 
-                feature.setId(uuidv4());
-                feature.set(TOOL_TYPE, context.current.toolType);
+                // 드로어가 미리 정해 둔 id · 종류가 있으면 따른다 (완드는 폴리곤을 만든다)
+                if (feature.getId() === undefined) feature.setId(uuidv4());
+                const preset = feature.get(TOOL_TYPE) as string | undefined;
+                feature.set(TOOL_TYPE, preset ?? context.current.toolType);
+                const maker = (preset && context.current.drawerMap.get(preset)) || value;
 
-                let mark = value.fromFeature(feature);
+                let mark = maker.fromFeature(feature);
                 feature.set(MARK, mark);
                 addLabel(mark);
+            });
+
+            // 드로어가 기존 마크를 지울 때 (완드의 합치기 · 빼기)
+            (draw as any).on('markremove', (evt: { feature: Feature }) => {
+                removeLabel(evt.feature);
+                context.current.source?.removeFeature(evt.feature);
             });
 
             // 브러시 스트로크가 끝나면 목록을 갱신해 onChange가 발화되도록 한다
@@ -534,6 +545,11 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
     };
     void maskSettingsVersion;
 
+    // 완드 설정 패널 — 드로어의 설정 · 마지막 결과가 바뀌면 다시 그린다
+    const wandDrawer = !readOnly && toolMode == Mode.Draw && activeDrawer instanceof MagicWandDrawer ? activeDrawer : undefined;
+    const [, setWandVersion] = useState(0);
+    useEffect(() => wandDrawer?.subscribe(() => setWandVersion(v => v + 1)), [wandDrawer]);
+
     return (
         <>
         {
@@ -554,6 +570,30 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
                             새 인스턴스
                         </Button>
                     }
+                </Stack>
+            </Box>
+        }
+        {
+            wandDrawer && !hideToolbar &&
+            <Box position={"absolute"} left={"75px"} top={"15px"} data-testid="magic-wand-panel"
+                onPointerDown={(e) => e.stopPropagation()}
+                sx={{ background: "white", borderRadius: 1, p: 1.5, width: 230, boxShadow: 1, zIndex: 2 }}>
+                <Stack spacing={0.5}>
+                    <Typography variant="caption" fontWeight={700}>매직 완드</Typography>
+                    <Typography variant="caption" id="wand-tolerance-label">허용 범위 <span data-testid="wand-tolerance-value">{wandDrawer.settings.tolerance}</span></Typography>
+                    <Slider size="small" min={0} max={255} value={wandDrawer.settings.tolerance}
+                        aria-labelledby="wand-tolerance-label"
+                        onChange={(_, v) => wandDrawer.setSettings({ tolerance: v as number })} />
+                    <FormControlLabel
+                        sx={{ m: 0, '& .MuiFormControlLabel-label': { fontSize: 12 } }}
+                        control={<Checkbox size="small" sx={{ p: 0.5 }} checked={wandDrawer.settings.contiguous}
+                            onChange={(e) => wandDrawer.setSettings({ contiguous: e.target.checked })} />}
+                        label="인접 영역만" />
+                    <Typography variant="caption" color="text.secondary">
+                        클릭: 새 영역 · Ctrl(⌘)+클릭: 합치기 · Shift+클릭: 빼기
+                    </Typography>
+                    {wandDrawer.message &&
+                        <Typography variant="caption" data-testid="wand-message" sx={{ color: 'primary.main' }}>{wandDrawer.message}</Typography>}
                 </Stack>
             </Box>
         }
