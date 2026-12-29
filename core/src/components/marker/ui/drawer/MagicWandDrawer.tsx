@@ -1,5 +1,5 @@
 import { Feature, Map as OlMap, MapBrowserEvent } from "ol";
-import { Geometry, Polygon } from "ol/geom";
+import { Geometry } from "ol/geom";
 import { Draw, Interaction, Modify, Select } from "ol/interaction";
 import VectorLayer from "ol/layer/Vector";
 import BaseEvent from "ol/events/Event";
@@ -7,17 +7,15 @@ import { Style } from "ol/style";
 import { FeatureLike } from "ol/Feature";
 import BaseMark from "../mark/BaseMark";
 import BaseDrawer from "./BaseDrawer";
-import { MAP_HEIGHT, MAP_WIDTH, MARK, SELECTED_LABEL, TOOL_TYPE } from "@/constants/tag";
+import { MARK, SELECTED_LABEL } from "@/constants/tag";
 import { ClassInfo } from "../../context";
-import {
-    DEFAULT_WAND_SETTINGS, PixelImage, Ring, WandSettings,
-    countPixels, rasterize, selectSimilar, touches, traceMask
-} from "@/lib/magicWand";
+import { DEFAULT_WAND_SETTINGS, PixelImage, WandSettings, countPixels, selectSimilar } from "@/lib/magicWand";
+import { COMBINE_RESULT_TOOL, CombineMode, combine, gridOf, modeOf } from "./shapeOps";
 
 /** 완드가 읽을 원본 이미지 (화면 타일이 아니라 원본 해상도 한 장) */
 export type WandImageSource = Blob | ImageBitmap | HTMLImageElement | HTMLCanvasElement | string;
 
-export type WandMode = 'new' | 'add' | 'subtract';
+export type WandMode = CombineMode;
 
 export interface MagicWandResult {
     mode: WandMode;
@@ -30,7 +28,7 @@ export interface MagicWandResult {
 }
 
 /** 완드가 만든 도형의 종류 — 폴리곤 도구로 그린 것과 똑같이 저장 · 수정된다 */
-export const WAND_RESULT_TOOL = "Polygon";
+export const WAND_RESULT_TOOL = COMBINE_RESULT_TOOL;
 
 /** ToolNavigator 에 마크 추가(drawend) · 삭제(markremove)를 알리는 이벤트 */
 export class WandMarkEvent extends BaseEvent {
@@ -90,8 +88,7 @@ class MagicWandInteraction extends Interaction {
         if (e.type === "click") {
             const ev = e.originalEvent as MouseEvent;
             if (ev.button !== 0) return true;
-            const mode: WandMode = ev.shiftKey ? "subtract" : (ev.ctrlKey || ev.metaKey) ? "add" : "new";
-            void this.drawer.pick(e.map, e.coordinate, mode, this);
+            void this.drawer.pick(e.map, e.coordinate, modeOf(ev), this);
             return false;
         }
         // 빠르게 두 번 눌러도 확대하지 않는다
@@ -195,59 +192,15 @@ class MagicWandDrawer extends BaseDrawer<BaseMark> {
             target.applyCursor();
         }
 
-        const mw = Number(map.get(MAP_WIDTH)), mh = Number(map.get(MAP_HEIGHT));
-        const { width: w, height: h } = img;
-        const toPixel = (c: number[]): [number, number] => [c[0] / mw * w, -c[1] / mh * h];
-        const toMap = (p: [number, number]): number[] => [p[0] / w * mw, -p[1] / h * mh];
-        const [px, py] = toPixel(coordinate);
+        const grid = gridOf(map, img);
+        if (!grid) return;
+        const [px, py] = grid.toPixel(coordinate);
         const sx = Math.floor(px), sy = Math.floor(py);
-        if (sx < 0 || sy < 0 || sx >= w || sy >= h) return;
+        if (sx < 0 || sy < 0 || sx >= img.width || sy >= img.height) return;
 
         const sel = selectSimilar(img, sx, sy, this.settings.tolerance, this.settings.contiguous);
         const pixels = countPixels(sel);
-
-        // 같은 클래스의 폴리곤 중 고른 영역과 맞닿은 것
-        const targets: { feature: Feature; mask: Uint8Array }[] = [];
-        if (mode !== "new") {
-            for (const f of this.layer.getSource()!.getFeatures()) {
-                if (f.get(TOOL_TYPE) !== WAND_RESULT_TOOL) continue;
-                const m = f.get(MARK) as BaseMark | undefined;
-                if ((m?.label?.labelName ?? "") !== (label?.labelName ?? "")) continue;
-                const geo = f.getGeometry();
-                if (!(geo instanceof Polygon)) continue;
-                const rings = geo.getCoordinates().map((r) => r.map(toPixel));
-                const mask = rasterize(rings, w, h);
-                if (touches(mask, sel, w, h)) targets.push({ feature: f, mask });
-            }
-        }
-
-        const toFeature = (ring: Ring, memo?: string) => {
-            const coords = ring.map(toMap);
-            coords.push(coords[0]);
-            const feature = new Feature(new Polygon([coords]));
-            feature.set(TOOL_TYPE, WAND_RESULT_TOOL);
-            return { feature, memo };
-        };
-
-        let created: { feature: Feature; memo?: string }[] = [];
-        let removed: Feature[] = [];
-        if (mode === "new" || (mode === "add" && targets.length === 0)) {
-            created = traceMask(sel, w, h).map((r) => toFeature(r));
-        } else if (mode === "add") {
-            const merged = sel.slice();
-            for (const t of targets) for (let i = 0; i < merged.length; i++) if (t.mask[i]) merged[i] = 1;
-            const memo = targets.map((t) => (t.feature.get(MARK) as BaseMark | undefined)?.memo).find(Boolean);
-            created = traceMask(merged, w, h).map((r) => toFeature(r, memo));
-            removed = targets.map((t) => t.feature);
-        } else {
-            for (const t of targets) {
-                const rest = t.mask;
-                for (let i = 0; i < rest.length; i++) if (sel[i]) rest[i] = 0;
-                const memo = (t.feature.get(MARK) as BaseMark | undefined)?.memo;
-                created.push(...traceMask(rest, w, h).map((r) => toFeature(r, memo)));
-                removed.push(t.feature);
-            }
-        }
+        const { created, removed, touched } = combine(this.layer, grid, label?.labelName, sel, mode);
 
         // 지우기 → 더하기 순서로 같은 틱에 알린다 (편집기는 한 번의 변경 · 되돌리기 한 칸으로 받는다)
         for (const f of removed) target.dispatchEvent(new WandMarkEvent("markremove", f));
@@ -258,7 +211,7 @@ class MagicWandDrawer extends BaseDrawer<BaseMark> {
         }
 
         const result: MagicWandResult = { mode, pixels, added: created.length, removed: removed.length };
-        this.message = describe(result, targets.length);
+        this.message = describe(result, touched);
         this.emit();
         this.onResult?.(result);
     }

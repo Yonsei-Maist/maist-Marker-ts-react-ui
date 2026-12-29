@@ -1,6 +1,6 @@
 import { Feature } from "ol";
 import { Coordinate } from "ol/coordinate";
-import { primaryAction, platformModifierKeyOnly, altKeyOnly, singleClick } from "ol/events/condition";
+import { primaryAction, platformModifierKeyOnly, altKeyOnly, singleClick, never } from "ol/events/condition";
 import { Geometry, Polygon } from "ol/geom";
 import { Draw, Modify, Select } from "ol/interaction";
 import BaseMark, { LabelFormat } from "../mark/BaseMark";
@@ -146,7 +146,9 @@ class PolygonDrawer extends BaseDrawer<PolygonMark> {
             source: layer.getSource(),
             type: "Polygon",
             condition: this.condition,
-            freehand: false
+            freehand: false,
+            // Shift 는 빼기(Shift+그리기)에 쓴다 — 자유곡선 전환을 끈다 (1.4.1-snapshot.8)
+            freehandCondition: never
         });
         
         this.draw.on('drawend', function(event) {

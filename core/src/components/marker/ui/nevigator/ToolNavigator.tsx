@@ -11,6 +11,7 @@ import {
     primaryAction,
 } from 'ol/events/condition';
 import { Feature } from 'ol';
+import { unByKey } from 'ol/Observable';
 
 import { v4 as uuidv4 } from 'uuid';
 import BaseDrawer from '../drawer/BaseDrawer';
@@ -33,6 +34,7 @@ import ImageLayer from "ol/layer/Image";
 import ImageCanvasSource from "ol/source/ImageCanvas";
 import MaskDrawer, { createMaskCanvasFunction, getMaskSettings } from "../drawer/MaskDrawer";
 import MagicWandDrawer from "../drawer/MagicWandDrawer";
+import { COMBINABLE_TOOLS, COMBINE_RESULT_TOOL, CombineMode, combine, gridOf, modeOf, rasterizeFeature } from "../drawer/shapeOps";
 import { Checkbox, FormControlLabel } from "@mui/material";
 import { Button, Slider, Stack, Typography } from "@mui/material";
 import { CURRENT_INSTANCE } from "@/constants/tag";
@@ -79,6 +81,12 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
 
     const context = useRef({ drawerMap: new Map<string, BaseDrawer<BaseMark>>(), toolType: "" } as ToolContext);
     const keydownRef = useRef<((evt: KeyboardEvent) => void) | null>(null);
+    /**
+     * 그리는 동안 누른 Ctrl(⌘) · Shift — 그리기를 시작한 클릭부터 끝내는 클릭까지 한 번이라도 눌렀으면
+     * 다 그린 도형(폴리곤 · 사각형)을 같은 클래스 도형과 합치거나(Ctrl) 뺀다(Shift).
+     */
+    const sketch = useRef({ sketching: false, shift: false, ctrl: false });
+    const pointerDownRef = useRef<{ el: HTMLElement; fn: (e: PointerEvent) => void } | null>(null);
     const [toolType, setToolType] = useState("");
     const [toolMode, setToolMode] = useState(Mode.Draw);
 
@@ -91,6 +99,42 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
             }
         };
     }, []);
+
+    /** 그려 놓은 도형을 같은 클래스 도형과 합치거나 뺀다. 그린 도형을 그대로 둘 때(맞닿은 도형 없이 합치기)는 false */
+    function combineDrawn(layer: VectorLayer<Feature<Geometry>>, feature: Feature, mode: CombineMode): boolean {
+        const map_ = layer.get('map') ?? map;
+        const { drawerMap, source } = context.current;
+        const maker = drawerMap.get(COMBINE_RESULT_TOOL);
+        const grid = map_ ? gridOf(map_) : undefined;
+        if (!map_ || !maker || !grid) return false;
+        const sel = rasterizeFeature(feature, grid);
+        if (!sel) return false;
+        const labelName = (map_.get(SELECTED_LABEL) as { labelName?: string } | undefined)?.labelName;
+        const { created, removed, touched } = combine(layer, grid, labelName, sel, mode, feature);
+        if (mode === 'add' && touched === 0) return false;
+        // 그린 도형은 남기지 않는다 — Draw 가 이 처리 바로 뒤에 소스에 넣으므로 들어오는 즉시 뺀다
+        // (마크가 없는 피처가 그려지면 스타일 함수가 실패한다)
+        if (source) {
+            const key = source.on('addfeature', (e) => {
+                if (e.feature !== feature) return;
+                unByKey(key);
+                source.removeFeature(feature);
+            });
+            setTimeout(() => unByKey(key), 0);
+        }
+        for (const f of removed) {
+            removeLabel(f);
+            source?.removeFeature(f);
+        }
+        for (const { feature: f, memo } of created) {
+            f.setId(uuidv4());
+            const mark = maker.fromFeature(f);
+            f.set(MARK, mark);
+            if (memo) mark.memo = memo;
+            addLabel(mark);
+        }
+        return true;
+    }
 
     function createDrawers(layer: VectorLayer<Feature<Geometry>>, select: Select) {
         const { drawerMap } = context.current;
@@ -110,12 +154,24 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
         drawerMap.forEach((value) => {
             let draw = value.createDraw(layer);
 
+            draw.on('drawstart', () => { sketch.current.sketching = true; });
+            draw.on('drawabort', () => { sketch.current.sketching = false; });
+
             draw.on('drawend', (evt: DrawEvent) => {
                 let feature = evt.feature;
+                const s = sketch.current;
+                const drawnMode = s.sketching ? modeOf({ shiftKey: s.shift, ctrlKey: s.ctrl }) : 'new';
+                s.sketching = false;
 
                 // 드로어가 미리 정해 둔 id · 종류가 있으면 따른다 (완드는 폴리곤을 만든다)
                 if (feature.getId() === undefined) feature.setId(uuidv4());
                 const preset = feature.get(TOOL_TYPE) as string | undefined;
+
+                // 폴리곤 · 사각형을 Ctrl / Shift 를 누른 채 그렸으면 같은 클래스 도형과 합치거나 뺀다
+                if (!preset && drawnMode !== 'new' && COMBINABLE_TOOLS.includes(context.current.toolType)
+                    && feature.getGeometry() instanceof Polygon && combineDrawn(layer, feature, drawnMode)) {
+                    return;
+                }
                 feature.set(TOOL_TYPE, preset ?? context.current.toolType);
                 const maker = (preset && context.current.drawerMap.get(preset)) || value;
 
@@ -138,6 +194,20 @@ function ToolNavigator({ pageLabelInfo, fitPoint, modifyOnly, toolRequest, onToo
 
         const map_ = layer.get('map') ?? map;
         drawerMap.forEach((value) => { value.map = map_; });
+
+        // 그리는 동안 누른 Ctrl · Shift 를 모은다 (그리기 시작 클릭 포함)
+        if (pointerDownRef.current) pointerDownRef.current.el.removeEventListener('pointerdown', pointerDownRef.current.fn, true);
+        if (map_) {
+            const fn = (e: PointerEvent) => {
+                const s = sketch.current;
+                const ctrl = e.ctrlKey || e.metaKey;
+                if (s.sketching) { s.shift = s.shift || e.shiftKey; s.ctrl = s.ctrl || ctrl; }
+                else { s.shift = e.shiftKey; s.ctrl = ctrl; }
+            };
+            const el = map_.getViewport();
+            el.addEventListener('pointerdown', fn, true);
+            pointerDownRef.current = { el, fn };
+        }
         if (map_) {
             map_.set(DRAWER_MAP, drawerMap);
             map_.set(FIT_POINT, fitPoint);
