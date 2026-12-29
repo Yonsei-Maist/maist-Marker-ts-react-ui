@@ -346,7 +346,8 @@ function MapProvider({ fileUri, fileBlob, children, axiosInstance, labelNameList
 
     useEffect(() => {
         if (!load) {
-            var interactions = defaultInteraction({ altShiftDragRotate: false, pinchRotate: false });
+            // Shift+끌기 확대(DragZoom)는 끈다 — Shift 는 빼기(Shift+그리기 · Shift+완드)와 더해 고르기에 쓴다 (1.4.1-snapshot.9)
+            var interactions = defaultInteraction({ altShiftDragRotate: false, pinchRotate: false, shiftDragZoom: false });
             const map = new olMap({
                 interactions,
                 controls: defaults({ zoom: false, rotate: false }).extend([]),
